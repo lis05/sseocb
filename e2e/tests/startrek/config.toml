@@ -1,0 +1,11 @@
+[vp]
+include_sections = [".rodata", ".rodata.*"]
+prefetch_size = 4
+profile = "profile.txt"
+
+[decompressor]
+name = "blaris"
+
+[features]
+int = ["disable-safety"]
+rv32_isa = ["disable-safety"]

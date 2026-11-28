@@ -21,11 +21,19 @@ scratch/
 crates/sim/test_run/artifacts/
 playground/artifacts
 e2e/tests/**/artifacts/
+hw/**/artifacts/
+
 
 # Python cache
 __pycache__/
 *.pyc
+.venv/
 
 # Local private notes & research
 sseocb_blaris_spec.md
 
+sseocb_paper.tex
+sseocb_paper.pdf
+
+**/*.json
+**/*.dot

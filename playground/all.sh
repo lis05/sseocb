@@ -5,144 +5,93 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$SCRIPT_DIR"
 
-CLANG="${CLANG:-clang}"
-CLANG_GUEST="${CLANG_GUEST:-$REPO_ROOT/scripts/clang-guest}"
-CLANG_NATIVE="${CLANG_NATIVE:-$REPO_ROOT/scripts/clang-native}"
+CLANG_GUEST="$REPO_ROOT/scripts/clang-guest"
+CLANG_NATIVE="$REPO_ROOT/scripts/clang-native"
 O_TOOL="$REPO_ROOT/o"
 
-MODE_BENCH=0
-MODE_NATIVE=0
-DEBUG=1
+FORWARD_ARGS=()
+OVERRIDES=()
+HAS_DEBUG_CHOICE=0
+DO_CLEAN=0
 LOG=0
-EXTRA_ARGS=()
 
-for arg in "$@"; do
-    case "$arg" in
-        --bench)
-            MODE_BENCH=1
-            DEBUG=0
-            ;;
-        --native)
-            MODE_NATIVE=1
-            ;;
-        --debug)
-            DEBUG=1
-            ;;
-        --run|--no-debug)
-            DEBUG=0
-            ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --clean)
-            rm -rf artifacts
-            ;;
-        --blaris)
-            EXTRA_ARGS+=(--decompressor blaris)
-            ;;
-        --graemi)
-            EXTRA_ARGS+=(--decompressor graemi)
-            ;;
-        --noop)
-            EXTRA_ARGS+=(--decompressor noop)
-            ;;
-        --size)
-            EXTRA_ARGS+=(--size)
-            ;;
-        --size-only)
-            EXTRA_ARGS+=(--size-only)
-            DEBUG=0
+            DO_CLEAN=1
+            shift
             ;;
         --log)
-            EXTRA_ARGS+=(--log)
             LOG=1
+            export SSEOCB_LOG=1
+            FORWARD_ARGS+=("$1")
+            shift
             ;;
-        --no-native-c)
-            export SSEOCB_NATIVE_NO_C=1
-            EXTRA_ARGS+=(--no-native-c)
+        -D|--set)
+            OVERRIDES+=("$2")
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
             ;;
-        -h|--help)
-            echo "Usage: ./all.sh [OPTIONS] [-- EXTRA_O_FLAGS...]"
-            echo ""
-            echo "Options:"
-            echo "  --bench       Run benchmark comparison between native and SSEOCB"
-            echo "  --native      Run native target (without SSEOCB)"
-            echo "  --debug       Run in interactive simulator debugger (default unless --bench)"
-            echo "  --run         Run headless without debugger and print UART output"
-            echo "  --blaris      Use blaris decompressor (default: noop)"
-            echo "  --graemi      Use graemi decompressor"
-            echo "  --noop        Use noop decompressor"
-            echo "  --size        Print detailed memory size breakdown"
-            echo "  --size-only   Print memory size breakdown without running simulator"
-            echo "  --log         Print every command executed"
-            echo "  --clean       Clean artifacts/ directory before building"
-            echo "  -h, --help    Show this help message"
-            exit 0
+        -D*)
+            OVERRIDES+=("${1#-D}")
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
+        --config|-c)
+            export SSEOCB_CONFIG="$(realpath "$2")"
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --bench|--native|--run|--no-debug|--size-only|--test)
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
+        --profile)
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            if [[ $# -ge 2 && ! "$2" =~ ^- ]]; then
+                FORWARD_ARGS+=("$2")
+                shift
+            fi
+            shift
+            ;;
+        --debug)
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            shift
             ;;
         *)
-            EXTRA_ARGS+=("$arg")
+            FORWARD_ARGS+=("$1")
+            shift
             ;;
     esac
 done
 
+if [[ $DO_CLEAN -eq 1 && ${#FORWARD_ARGS[@]} -eq 0 && $HAS_DEBUG_CHOICE -eq 0 ]]; then
+    rm -rf artifacts
+    exit 0
+fi
+
+if [[ $DO_CLEAN -eq 1 ]]; then
+    rm -rf artifacts
+fi
+
+if [[ ${#OVERRIDES[@]} -gt 0 ]]; then
+    export SSEOCB_OVERRIDES="$(IFS=';'; echo "${OVERRIDES[*]}")"
+fi
+
+if [[ $HAS_DEBUG_CHOICE -eq 0 ]]; then
+    FORWARD_ARGS+=(--debug)
+fi
+
 mkdir -p artifacts
 
-# 1. Compile main.c as rv32e (guest code)
-if [[ $LOG -eq 1 ]]; then
-    echo "+ $CLANG_GUEST -I $SCRIPT_DIR -c main.c -o artifacts/guest.o"
-fi
-"$CLANG_GUEST" \
-    -I "$SCRIPT_DIR" \
-    -c main.c \
-    -o artifacts/guest.o
+# 1. Compile main.c as guest code
+"$CLANG_GUEST" -I "$SCRIPT_DIR" -c main.c -o artifacts/guest.o
 
+# 2. Compile native.c as native code
+"$CLANG_NATIVE" -I "$SCRIPT_DIR" -c native.c -o artifacts/guest-native.o
 
-# 2. Compile native.c as rv32e (native code)
-if [[ $LOG -eq 1 ]]; then
-    echo "+ $CLANG_NATIVE -I $SCRIPT_DIR -c native.c -o artifacts/guest-native.o"
-fi
-"$CLANG_NATIVE" \
-    -I "$SCRIPT_DIR" \
-    -c native.c \
-    -o artifacts/guest-native.o
-
-# 3. Assemble command for orchestrator
-if [[ $MODE_BENCH -eq 1 ]]; then
-    cmd=(
-        "$O_TOOL" run bench
-        --guest-obj artifacts/guest.o
-        --guest-native-obj artifacts/guest-native.o
-        --memory-ld memory.ld
-        --output artifacts
-        --print-output
-    )
-elif [[ $MODE_NATIVE -eq 1 ]]; then
-    cmd=(
-        "$O_TOOL" run native
-        --guest-obj artifacts/guest.o
-        --guest-native-obj artifacts/guest-native.o
-        --memory-ld memory.ld
-        --output artifacts
-    )
-    if [[ $DEBUG -eq 1 ]]; then
-        cmd+=(--debug)
-    else
-        cmd+=(--print-output)
-    fi
-else
-    cmd=(
-        "$O_TOOL" run sseocb
-        --guest-obj artifacts/guest.o
-        --guest-native-obj artifacts/guest-native.o
-        --memory-ld memory.ld
-        --output artifacts
-    )
-    if [[ $DEBUG -eq 1 ]]; then
-        cmd+=(--debug)
-    else
-        cmd+=(--print-output)
-    fi
-fi
-
-if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
-    cmd+=("${EXTRA_ARGS[@]}")
-fi
-
-exec "${cmd[@]}"
+# 3. Run orchestrator
+exec "$O_TOOL" "${FORWARD_ARGS[@]}"

@@ -1,0 +1,11 @@
+1. feature flag to disable safety checks in int/
+2. flag to compile bridge + int/ as rvc
+4. add on-demand section compression (.rodata?)
+5. make int + bridger cross-platform (e.g. Arm CortexM)
+6. partitioning algorith: 2. split between guest and native
+7. support M extension
+8. add FreeRTOS in e2e
+9. add interrupt test in e2e
+10. test on real hardware
+11. benchmarks
+12. add cache to decoding

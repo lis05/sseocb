@@ -1,0 +1,17 @@
+[vp]
+include_sections = [".rodata", ".rodata.*"]
+prefetch_size = 4
+profile = "profile.txt"
+
+[gn_split]
+enable=false
+profile="profile2.json"
+budget="1KiB"
+
+[decompressor]
+name = "blaris"
+
+[features]
+int = ["disable-safety"]
+blaris_core = ["disable-safety"]
+rv32_isa = ["disable-safety"]

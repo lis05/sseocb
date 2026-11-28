@@ -1,0 +1,11 @@
+[decompressor]
+name = "blaris"
+
+[vp]
+profile = "profile.txt"
+prefetch_size = 32
+
+[gn_split]
+enable=true
+budget="5KiB"
+profile="profile2.json"

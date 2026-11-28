@@ -1,0 +1,2 @@
+[paths]
+guest_native_obj = "artifacts/guest-native.o"

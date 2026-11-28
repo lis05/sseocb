@@ -15,6 +15,20 @@ def get_region_aliases(memory_ld: Path) -> str:
         aliases.append('REGION_ALIAS("RAM", SRAM);')
     if has_ram and not has_sram:
         aliases.append('REGION_ALIAS("SRAM", RAM);')
+
+    has_flash = "flash" in words
+    has_iflash = "iflash" in words
+    has_dflash = "dflash" in words
+    if has_flash:
+        if not has_iflash:
+            aliases.append('REGION_ALIAS("IFLASH", FLASH);')
+        if not has_dflash:
+            aliases.append('REGION_ALIAS("DFLASH", FLASH);')
+    else:
+        if has_iflash and not has_flash:
+            aliases.append('REGION_ALIAS("FLASH", IFLASH);')
+        if has_iflash and not has_dflash:
+            aliases.append('REGION_ALIAS("DFLASH", IFLASH);')
     return "\n".join(aliases) + ("\n" if aliases else "")
 
 
@@ -27,20 +41,18 @@ def compile_rv32e_if_source(
 ) -> Path:
     if src_or_obj.suffix.lower() == ".c":
         inc_args = ["-I", str(src_or_obj.parent.resolve())]
-        for inc in config.include_dirs:
-            inc_args.extend(["-I", str(Path(inc).resolve())])
         if is_guest:
             cmd = [
                 toolchain.clang_guest,
                 *inc_args,
-                *config.c_flags,
                 "-c",
                 src_or_obj.resolve(),
                 "-o",
                 out_obj.resolve(),
             ]
         else:
-            arch = "rv32ec" if config.native_c else "rv32e"
+            arch = "rv32ec" if config.native_rvc else "rv32e"
+            opt = f"-O{config.native_opt_level}"
             cmd = [
                 toolchain.clang,
                 "--target=riscv32",
@@ -50,14 +62,19 @@ def compile_rv32e_if_source(
                 "-ffreestanding",
                 "-nostdlib",
                 "-fno-optimize-sibling-calls",
-                "-Oz",
+                "-ffunction-sections",
+                opt,
                 *inc_args,
-                *config.c_flags,
+                *config.native_c_flags,
+            ]
+            if not config.native_outline:
+                cmd.append("-mno-outline")
+            cmd.extend([
                 "-c",
                 src_or_obj.resolve(),
                 "-o",
                 out_obj.resolve(),
-            ]
+            ])
         toolchain.run(cmd)
         return out_obj
     return src_or_obj
@@ -75,17 +92,17 @@ def build_native(config: Config, toolchain: Toolchain) -> Tuple[Path, str, Path]
         is_guest=True,
     )
 
-
-    native_arch = "rv32ec" if config.native_c else "rv32e"
+    native_arch = "rv32ec" if config.native_rvc else "rv32e"
+    guest_target = "rv32ec"
 
     # 1. Promote guest.o to rv32ec
-    guest_promoted = out / "guest-promoted-rv32ec.o"
+    guest_promoted = out / f"guest-promoted-{guest_target}.o"
     toolchain.run([
         toolchain.tool,
         "promote",
         guest_obj,
         guest_promoted,
-        "rv32ec",
+        guest_target,
     ])
 
     # 2. Promote guest-native.o to rv32ec (or rv32e) if provided
@@ -162,24 +179,23 @@ __sseocb_native_entry:
 {aliases}
 SECTIONS
 {{
-    .text : {{
+    .text.__sseocb_native_entry : {{
         . = ALIGN(4);
         KEEP(*(.text.__sseocb_native_entry))
-        KEEP(*(.text .text.*))
         . = ALIGN(4);
-    }} > FLASH
+    }} > IFLASH
 
     .rodata : {{
         . = ALIGN(4);
         KEEP(*(.rodata .rodata.* .srodata .srodata.*))
         . = ALIGN(4);
-    }} > FLASH
+    }} > DFLASH
 
     .data : {{
         . = ALIGN(4);
         KEEP(*(.data .data.* .sdata .sdata.*))
         . = ALIGN(4);
-    }} > RAM AT > FLASH
+    }} > RAM AT > DFLASH
     _sdata = ADDR(.data);
     _edata = ADDR(.data) + SIZEOF(.data);
     _sidata = LOADADDR(.data);
@@ -204,7 +220,7 @@ SECTIONS
     link_cmd = [
         toolchain.clang,
         "--target=riscv32",
-        "-march=rv32ec",
+        f"-march={native_arch}",
         "-mabi=ilp32e",
         "-mno-relax",
         "-nostdlib",
@@ -218,6 +234,7 @@ SECTIONS
         link_cmd.append(f"-Wl,-T,{config.guest_native_ld.resolve()}")
 
     link_cmd.extend([
+        "-Wl,--gc-sections",
         f"-Wl,-T,{native_sections_ld.resolve()}",
         "-Wl,-e,__sseocb_native_entry",
         f"-Wl,-Map={native_map.resolve()}",
@@ -229,22 +246,12 @@ SECTIONS
         link_cmd.append(native_promoted)
 
     link_cmd.extend(config.guest_linker_flags)
-    link_cmd.extend(config.guest_native_linker_flags)
+    link_cmd.extend(config.native_linker_flags)
     link_cmd.extend(["-o", native_o])
 
     toolchain.run(link_cmd)
 
-    # 6. Extract flat binary
-    native_bin = out / "native.bin"
-    toolchain.run([
-        toolchain.llvm_objcopy,
-        "-O",
-        "binary",
-        native_o,
-        native_bin,
-    ])
-
-    # 7. Extract entry address
+    # 6. Extract entry address
     readelf_res = toolchain.run([
         toolchain.llvm_readelf,
         "-h",
@@ -255,4 +262,4 @@ SECTIONS
         raise ToolchainError(f"Could not parse entry point address from readelf output:\n{readelf_res.stdout}")
     entry_addr = match.group(1)
 
-    return native_bin, entry_addr, native_o
+    return native_o, entry_addr, native_o

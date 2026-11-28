@@ -7,157 +7,131 @@ cd "$SCRIPT_DIR"
 
 O_TOOL="$REPO_ROOT/o"
 
-MODE_BENCH=0
-MODE_NATIVE=0
-MODE_TEST=0
-DEBUG=1
+FORWARD_ARGS=()
+OVERRIDES=()
+HAS_DEBUG_CHOICE=0
+DO_CLEAN=0
 LOG=0
-EXTRA_ARGS=()
+IS_TEST=0
+IS_NATIVE=0
 
-for arg in "$@"; do
-    case "$arg" in
-        --bench)
-            MODE_BENCH=1
-            DEBUG=0
-            ;;
-        --native)
-            MODE_NATIVE=1
-            ;;
-        --test)
-            MODE_TEST=1
-            DEBUG=0
-            ;;
-        --debug)
-            DEBUG=1
-            ;;
-        --run|--no-debug)
-            DEBUG=0
-            ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --clean)
-            make -s clean
-            ;;
-        --blaris)
-            EXTRA_ARGS+=(--decompressor blaris)
-            ;;
-        --graemi)
-            EXTRA_ARGS+=(--decompressor graemi)
-            ;;
-        --noop)
-            EXTRA_ARGS+=(--decompressor noop)
-            ;;
-        --size)
-            EXTRA_ARGS+=(--size)
-            ;;
-        --size-only)
-            EXTRA_ARGS+=(--size-only)
-            DEBUG=0
+            DO_CLEAN=1
+            shift
             ;;
         --log)
-            EXTRA_ARGS+=(--log)
             LOG=1
+            export SSEOCB_LOG=1
+            FORWARD_ARGS+=("$1")
+            shift
             ;;
-        --no-native-c)
-            export SSEOCB_NATIVE_NO_C=1
-            EXTRA_ARGS+=(--no-native-c)
+        -D|--set)
+            OVERRIDES+=("$2")
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
             ;;
-        -h|--help)
-            echo "Usage: ./all.sh [OPTIONS] [-- EXTRA_O_FLAGS...]"
-            echo ""
-            echo "Options:"
-            echo "  --test        Run headless, compare output with expected_output.txt, print TEST: PASSED/FAILED"
-            echo "  --bench       Run benchmark comparison between native and SSEOCB"
-            echo "  --native      Run native target (without SSEOCB)"
-            echo "  --debug       Run in interactive simulator debugger (default)"
-            echo "  --run         Run headless without debugger and print UART output"
-            echo "  --blaris      Use blaris decompressor"
-            echo "  --graemi      Use graemi decompressor"
-            echo "  --noop        Use noop decompressor (default)"
-            echo "  --size        Print detailed memory size breakdown"
-            echo "  --size-only   Print memory size breakdown without running simulator"
-            echo "  --log         Print every command executed"
-            echo "  --clean       Clean artifacts/ directory before building"
-            echo "  -h, --help    Show this help message"
-            exit 0
+        -D*)
+            OVERRIDES+=("${1#-D}")
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
+        --config|-c)
+            export SSEOCB_CONFIG="$(realpath "$2")"
+            FORWARD_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --test)
+            IS_TEST=1
+            HAS_DEBUG_CHOICE=1
+            shift
+            ;;
+        --native)
+            IS_NATIVE=1
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
+        --bench|--run|--no-debug|--size-only|--debug)
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            shift
+            ;;
+        --profile|--profile2)
+            HAS_DEBUG_CHOICE=1
+            FORWARD_ARGS+=("$1")
+            if [[ $# -ge 2 && ! "$2" =~ ^- ]]; then
+                FORWARD_ARGS+=("$2")
+                shift
+            fi
+            shift
             ;;
         *)
-            EXTRA_ARGS+=("$arg")
+            FORWARD_ARGS+=("$1")
+            shift
             ;;
     esac
 done
 
-# 1. Build guest.o (and guest-native.o if present) via Makefile
+if [[ $DO_CLEAN -eq 1 && ${#FORWARD_ARGS[@]} -eq 0 && $HAS_DEBUG_CHOICE -eq 0 ]]; then
+    make clean
+    exit 0
+fi
+
+if [[ $DO_CLEAN -eq 1 ]]; then
+    make clean
+fi
+
+IS_PROFILING=0
+for arg in "${FORWARD_ARGS[@]}"; do
+    if [[ "$arg" == "--profile" || "$arg" == "--profile2" ]]; then
+        IS_PROFILING=1
+        break
+    fi
+done
+
+if [[ $IS_PROFILING -eq 1 ]]; then
+    OVERRIDES+=("guest.outline=false" "native.outline=false")
+elif [[ $IS_NATIVE -eq 1 ]]; then
+    HAS_GUEST_OUTLINE=0
+    for ovr in "${OVERRIDES[@]}"; do
+        if [[ "$ovr" =~ ^guest\.outline= ]]; then
+            HAS_GUEST_OUTLINE=1
+            break
+        fi
+    done
+    if [[ $HAS_GUEST_OUTLINE -eq 0 ]]; then
+        OVERRIDES+=("guest.outline=true")
+    fi
+fi
+
+
+if [[ ${#OVERRIDES[@]} -gt 0 ]]; then
+    export SSEOCB_OVERRIDES="$(IFS=';'; echo "${OVERRIDES[*]}")"
+fi
+
+if [[ $IS_TEST -eq 1 ]]; then
+    FORWARD_ARGS+=(--run)
+elif [[ $HAS_DEBUG_CHOICE -eq 0 ]]; then
+    FORWARD_ARGS+=(--debug)
+fi
+
+# 1. Build guest.o and guest-native.o
 if [[ $LOG -eq 1 ]]; then
     make all
 else
     make -s all
 fi
 
-COMMON_O_ARGS=(
-    --guest-obj artifacts/guest.o
-    --memory-ld memory.ld
-    --output artifacts
-)
-
-if [[ -f artifacts/guest-native.o ]]; then
-    COMMON_O_ARGS+=(--guest-native-obj artifacts/guest-native.o)
-fi
-
-if [[ -f guest.ld ]]; then
-    COMMON_O_ARGS+=(--guest-ld guest.ld)
-fi
-
-if [[ -f guest-native.ld ]]; then
-    COMMON_O_ARGS+=(--guest-native-ld guest-native.ld)
-fi
-
-# 2. Assemble command for orchestrator
-if [[ $MODE_TEST -eq 1 ]]; then
-    if [[ $MODE_NATIVE -eq 1 ]]; then
-        cmd=("$O_TOOL" run native "${COMMON_O_ARGS[@]}" --print-output --expected-output expected_output.txt)
-    else
-        cmd=("$O_TOOL" run sseocb "${COMMON_O_ARGS[@]}" --print-output --expected-output expected_output.txt)
-    fi
-    if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
-        cmd+=("${EXTRA_ARGS[@]}")
-    fi
-
-    if "${cmd[@]}"; then
-        echo "TEST: PASSED"
-        exit 0
-    else
+# 2. Run orchestrator
+if ! "$O_TOOL" "${FORWARD_ARGS[@]}"; then
+    if [[ $IS_TEST -eq 1 ]]; then
         echo "TEST: FAILED"
-        exit 1
     fi
-elif [[ $MODE_BENCH -eq 1 ]]; then
-    cmd=(
-        "$O_TOOL" run bench
-        "${COMMON_O_ARGS[@]}"
-        --print-output
-    )
-elif [[ $MODE_NATIVE -eq 1 ]]; then
-    cmd=(
-        "$O_TOOL" run native
-        "${COMMON_O_ARGS[@]}"
-    )
-    if [[ $DEBUG -eq 1 ]]; then
-        cmd+=(--debug)
-    else
-        cmd+=(--print-output)
-    fi
-else
-    cmd=(
-        "$O_TOOL" run sseocb
-        "${COMMON_O_ARGS[@]}"
-    )
-    if [[ $DEBUG -eq 1 ]]; then
-        cmd+=(--debug)
-    else
-        cmd+=(--print-output)
-    fi
+    exit 1
 fi
 
-if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
-    cmd+=("${EXTRA_ARGS[@]}")
+if [[ $IS_TEST -eq 1 ]]; then
+    echo "TEST: PASSED"
 fi
-
-exec "${cmd[@]}"

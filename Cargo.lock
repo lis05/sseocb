@@ -9,27 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "blaris-compress"
-version = "0.1.0"
-source = "git+https://github.com/lis05/blaris#bfd42b450e9053a6fcf0f1e4a0cf2f551d86f292"
-dependencies = [
- "blaris-core",
-]
-
-[[package]]
-name = "blaris-core"
-version = "0.1.0"
-source = "git+https://github.com/lis05/blaris#bfd42b450e9053a6fcf0f1e4a0cf2f551d86f292"
-
-[[package]]
-name = "blaris-decompress"
-version = "0.1.0"
-source = "git+https://github.com/lis05/blaris#bfd42b450e9053a6fcf0f1e4a0cf2f551d86f292"
-dependencies = [
- "blaris-core",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -37,9 +16,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.2"
+version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
+checksum = "0ba106e844045ddc02c20768ac4b0b7cb45f2cc2ecbd833ac9f5dacb183c2055"
 dependencies = [
  "cfg-if",
 ]
@@ -111,9 +90,8 @@ dependencies = [
 name = "int"
 version = "0.1.0"
 dependencies = [
- "blaris-decompress",
  "graemi-decompress",
- "rv32-isa",
+ "rvc-transcode",
 ]
 
 [[package]]
@@ -181,6 +159,10 @@ dependencies = [
 
 [[package]]
 name = "rv32-isa"
+version = "0.1.0"
+
+[[package]]
+name = "rvc-transcode"
 version = "0.1.0"
 
 [[package]]
@@ -255,11 +237,11 @@ dependencies = [
 name = "tool"
 version = "0.1.0"
 dependencies = [
- "blaris-compress",
  "graemi-compress",
  "graemi-decompress",
  "object",
  "rv32-isa",
+ "rvc-transcode",
  "serde",
  "serde_json",
 ]

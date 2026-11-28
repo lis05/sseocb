@@ -72,6 +72,8 @@ def run_sim(
     max_cycles: int = 0,
     debug: bool = False,
     stream_output: bool = False,
+    profile: Optional[Path] = None,
+    profile2: Optional[Path] = None,
 ) -> SimResult:
     cmd = [toolchain.sim]
 
@@ -101,6 +103,10 @@ def run_sim(
         cmd.extend(["--entry", entry])
     if elf_path:
         cmd.extend(["--elf", elf_path])
+    if profile is not None:
+        cmd.extend(["--profile", str(profile)])
+    if profile2 is not None:
+        cmd.extend(["--profile2", str(profile2)])
     cmd.append(bin_path)
 
     if toolchain.log:

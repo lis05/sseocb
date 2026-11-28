@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TESTS_DIR="$SCRIPT_DIR/tests"
 
-DECOMPRESSORS=(--graemi --noop)
+DECOMPRESSORS=(noop blaris)
 
 for test_dir in "$TESTS_DIR"/*; do
     [[ -d "$test_dir" ]] || continue
@@ -13,7 +13,7 @@ for test_dir in "$TESTS_DIR"/*; do
         cd "$test_dir"
         for dec in "${DECOMPRESSORS[@]}"; do
             echo "=== [$test_name] $dec ==="
-            ./all.sh --test "$dec" "$@"
+            ./all.sh --clean --test -D "decompressor.name=$dec" "$@"
             echo ""
         done
     )

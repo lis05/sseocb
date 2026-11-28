@@ -1,0 +1,10 @@
+[paths]
+guest_native_obj = "artifacts/guest-native.o"
+
+[vp]
+profile = "profile.txt"
+prefetch_size = 4
+
+[features]
+int = ["disable-safety"]
+rv32_isa = ["disable-safety"]

@@ -1,11 +1,24 @@
 #include "uart.h"
+#include "platform.h"
 #include "arith.h"
 
 #define UART_BASE 0x40000000
 
-void uart_putc(char c) {
-    *(volatile char *)UART_BASE = c;
+__weak void serial_write_byte(uint8_t byte) {
+    *(volatile char *)UART_BASE = (char)byte;
 }
+
+__weak uint8_t serial_read_byte(void) {
+    return *(volatile uint8_t *)UART_BASE;
+}
+
+__weak void disable_watchdogs(void) {
+}
+
+void uart_putc(char c) {
+    serial_write_byte((uint8_t)c);
+}
+
 
 void uart_puts(const char *s) {
     while (*s) {

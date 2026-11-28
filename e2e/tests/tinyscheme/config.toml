@@ -1,0 +1,4 @@
+
+[vp]
+profile = "profile.txt"
+include_sections = [".rodata", ".rodata.*"]

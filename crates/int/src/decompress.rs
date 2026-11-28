@@ -2,7 +2,8 @@ use crate::asm;
 use crate::int;
 
 pub trait Decompressor {
-    fn decompress(vp_offset: u32, buf: &mut [u8]);
+    fn new() -> Self;
+    fn decompress(&mut self, vp_offset: u32, buf: &mut [u8]);
 }
 
 #[inline(always)]
@@ -17,7 +18,12 @@ pub fn is_slice_inside_vp(vp_offset: u32, len: usize) -> bool {
 pub struct NoopDecompressor;
 
 impl Decompressor for NoopDecompressor {
-    fn decompress(vp_offset: u32, buf: &mut [u8]) {
+    #[inline(always)]
+    fn new() -> Self {
+        Self
+    }
+
+    fn decompress(&mut self, vp_offset: u32, buf: &mut [u8]) {
         if !is_slice_inside_vp(vp_offset, buf.len()) {
             asm::emit_ebreak();
             loop {}
@@ -34,26 +40,70 @@ impl Decompressor for NoopDecompressor {
 pub type ChosenDecompressor = NoopDecompressor;
 
 #[cfg(feature = "blaris-dec")]
-pub struct BlarisDecompressor;
+#[repr(C)]
+#[derive(Default)]
+struct BlarisDecoder {
+    words: [usize; 5],
+}
+
+#[cfg(feature = "blaris-dec")]
+#[repr(C)]
+#[derive(Default)]
+struct BlarisCheckpoint {
+    position: u32,
+    control: u32,
+    literal: u32,
+    distance_bit: u32,
+}
+
+#[cfg(feature = "blaris-dec")]
+unsafe extern "C" {
+    fn blaris_init(data: *const u32, dec: *mut BlarisDecoder);
+    fn blaris_decompress(
+        dec: *const BlarisDecoder,
+        offset: u32,
+        buffer: *mut u8,
+        count: u32,
+        cp: *mut BlarisCheckpoint,
+    );
+}
+
+#[cfg(feature = "blaris-dec")]
+pub struct BlarisDecompressor {
+    dec: BlarisDecoder,
+    cp: BlarisCheckpoint,
+}
 
 #[cfg(feature = "blaris-dec")]
 impl Decompressor for BlarisDecompressor {
+    #[inline(always)]
+    fn new() -> Self {
+        let mut dec = BlarisDecoder::default();
+        let base = int::i_vpbase() as *const u32;
+        unsafe {
+            blaris_init(base, &mut dec);
+        }
+        Self {
+            dec,
+            cp: BlarisCheckpoint::default(),
+        }
+    }
+
     #[unsafe(link_section = ".__sseocb_i.decompressor")]
-    fn decompress(vp_offset: u32, buf: &mut [u8]) {
+    fn decompress(&mut self, vp_offset: u32, buf: &mut [u8]) {
         if !is_slice_inside_vp(vp_offset, buf.len()) {
             asm::emit_ebreak();
             loop {}
         }
 
-        let base = int::i_vpbase() as *const u8;
-        let end = int::i_vpend() as *const u8;
-        let len = (end as usize).saturating_sub(base as usize);
-        let from = unsafe { core::slice::from_raw_parts(base, len) };
-
-        let ok = blaris_decompress::decompress::decompress(from, buf, vp_offset as usize);
-        if !ok {
-            asm::emit_ebreak();
-            loop {}
+        unsafe {
+            blaris_decompress(
+                &self.dec,
+                vp_offset,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut self.cp,
+            );
         }
     }
 }
@@ -66,8 +116,13 @@ pub struct GraemiDecompressor;
 
 #[cfg(feature = "graemi-dec")]
 impl Decompressor for GraemiDecompressor {
+    #[inline(always)]
+    fn new() -> Self {
+        Self
+    }
+
     #[unsafe(link_section = ".__sseocb_i.decompressor")]
-    fn decompress(vp_offset: u32, buf: &mut [u8]) {
+    fn decompress(&mut self, vp_offset: u32, buf: &mut [u8]) {
         if !is_slice_inside_vp(vp_offset, buf.len()) {
             asm::emit_ebreak();
             loop {}

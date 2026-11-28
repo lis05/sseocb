@@ -8,8 +8,8 @@ license.workspace = true
 [dependencies]
 object = { version = "0.40.0", features = ["read", "build"] }
 rv32-isa = { path = "../rv32-isa" }
+rvc-transcode = { path = "../rvc-transcode" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-blaris-compress = { git = "https://github.com/lis05/blaris" }
 graemi-compress = { git = "https://github.com/lis05/graemi" }
 graemi-decompress = { git = "https://github.com/lis05/graemi" }

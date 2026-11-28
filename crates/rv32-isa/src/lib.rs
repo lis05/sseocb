@@ -152,7 +152,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                     | (((raw >> 11) & 0x3) << 4)
                     | (((raw >> 5) & 0x1) << 3)
                     | (((raw >> 6) & 0x1) << 2);
-                if nzuimm == 0 {
+                if cfg!(not(feature = "disable-safety")) && nzuimm == 0 {
                     return None;
                 }
                 Some(encode_i(opcode::OP_IMM, rd, funct3::ADDI, 2, nzuimm as i32))
@@ -206,7 +206,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
             }
             rvc::funct3::LI => {
                 let rd = ((raw >> 7) & 0x1F) as usize;
-                if rd == 0 {
+                if cfg!(not(feature = "disable-safety")) && rd == 0 {
                     return None;
                 }
                 let raw_imm = (((raw >> 12) & 0x1) << 5) | ((raw >> 2) & 0x1F);
@@ -224,17 +224,17 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                     let o5 = (raw >> 2) & 1;
                     let raw_imm = (o9 << 9) | (o8_7 << 7) | (o6 << 6) | (o5 << 5) | (o4 << 4);
                     let imm = ((raw_imm as i32) << 22) >> 22;
-                    if imm == 0 {
+                    if cfg!(not(feature = "disable-safety")) && imm == 0 {
                         return None;
                     }
                     Some(encode_i(opcode::OP_IMM, 2, funct3::ADDI, 2, imm))
-                } else if rd != 0 {
+                } else if rd != 0 || cfg!(feature = "disable-safety") {
                     // C.LUI
                     let o17 = ((raw >> 12) & 1) as u32;
                     let o16_12 = ((raw >> 2) & 0x1F) as u32;
                     let raw_imm = (o17 << 17) | (o16_12 << 12);
                     let imm = ((raw_imm as i32) << 14) >> 14;
-                    if imm == 0 {
+                    if cfg!(not(feature = "disable-safety")) && imm == 0 {
                         return None;
                     }
                     Some(encode_u(opcode::LUI, rd, imm))
@@ -248,7 +248,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                 match subop {
                     0b00 => {
                         let shamt5 = (raw >> 12) & 1;
-                        if shamt5 != 0 {
+                        if cfg!(not(feature = "disable-safety")) && shamt5 != 0 {
                             return None;
                         }
                         let shamt = ((raw >> 2) & 0x1F) as u32;
@@ -263,7 +263,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                     }
                     0b01 => {
                         let shamt5 = (raw >> 12) & 1;
-                        if shamt5 != 0 {
+                        if cfg!(not(feature = "disable-safety")) && shamt5 != 0 {
                             return None;
                         }
                         let shamt = ((raw >> 2) & 0x1F) as u32;
@@ -283,7 +283,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                     }
                     0b11 => {
                         let bit12 = (raw >> 12) & 1;
-                        if bit12 != 0 {
+                        if cfg!(not(feature = "disable-safety")) && bit12 != 0 {
                             return None;
                         }
                         let funct2 = (raw >> 5) & 0x3;
@@ -376,11 +376,11 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
         rvc::OP_C2 => match funct3 {
             rvc::funct3::SLLI => {
                 let rd = ((raw >> 7) & 0x1F) as usize;
-                if rd == 0 {
+                if cfg!(not(feature = "disable-safety")) && rd == 0 {
                     return None;
                 }
                 let shamt5 = (raw >> 12) & 1;
-                if shamt5 != 0 {
+                if cfg!(not(feature = "disable-safety")) && shamt5 != 0 {
                     return None;
                 }
                 let shamt = ((raw >> 2) & 0x1F) as u32;
@@ -395,7 +395,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
             }
             rvc::funct3::LWSP => {
                 let rd = ((raw >> 7) & 0x1F) as usize;
-                if rd == 0 {
+                if cfg!(not(feature = "disable-safety")) && rd == 0 {
                     return None;
                 }
                 let uimm = (((raw >> 2) & 0x3) << 6)
@@ -410,13 +410,13 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                 if bit12 == 0 {
                     if rs2 == 0 {
                         // C.JR
-                        if rs1 == 0 {
+                        if cfg!(not(feature = "disable-safety")) && rs1 == 0 {
                             return None;
                         }
                         Some(encode_i(opcode::JALR, 0, funct3::JALR, rs1, 0))
                     } else {
                         // C.MV
-                        if rs1 == 0 {
+                        if cfg!(not(feature = "disable-safety")) && rs1 == 0 {
                             return None;
                         }
                         Some(encode_r(opcode::OP, rs1, funct3::ADD, 0, rs2, funct7::BASE))
@@ -431,7 +431,7 @@ pub fn expand_compressed(raw: u16) -> Option<u32> {
                     }
                 } else {
                     // C.ADD
-                    if rs1 == 0 {
+                    if cfg!(not(feature = "disable-safety")) && rs1 == 0 {
                         return None;
                     }
                     Some(encode_r(
@@ -492,7 +492,7 @@ pub fn parse(raw: u32) -> Option<Instruction> {
 
         // JALR (I-type)
         opcode::JALR => {
-            if funct3 != funct3::JALR {
+            if cfg!(not(feature = "disable-safety")) && funct3 != funct3::JALR {
                 return None;
             }
             let imm = imm_i(raw);
@@ -550,15 +550,22 @@ pub fn parse(raw: u32) -> Option<Instruction> {
                 funct3::ORI => Some(Instruction::ori { rd, rs1, imm }),
                 funct3::ANDI => Some(Instruction::andi { rd, rs1, imm }),
                 // Shift amount is lower 5 bits (shamt), funct7 must be 0x00
-                funct3::SLLI if funct7 == funct7::BASE => {
-                    Some(Instruction::slli { rd, rs1, shamt })
+                funct3::SLLI => {
+                    if cfg!(not(feature = "disable-safety")) && funct7 != funct7::BASE {
+                        None
+                    } else {
+                        Some(Instruction::slli { rd, rs1, shamt })
+                    }
                 }
                 // SRLI funct7 == 0x00, SRAI funct7 == 0x20 (bit 30 set for arithmetic shift)
-                funct3::SRLI_SRAI if funct7 == funct7::BASE => {
-                    Some(Instruction::srli { rd, rs1, shamt })
-                }
-                funct3::SRLI_SRAI if funct7 == funct7::ALT => {
-                    Some(Instruction::srai { rd, rs1, shamt })
+                funct3::SRLI_SRAI => {
+                    if funct7 == funct7::ALT {
+                        Some(Instruction::srai { rd, rs1, shamt })
+                    } else if cfg!(not(feature = "disable-safety")) && funct7 != funct7::BASE {
+                        None
+                    } else {
+                        Some(Instruction::srli { rd, rs1, shamt })
+                    }
                 }
                 _ => None,
             }
@@ -566,26 +573,56 @@ pub fn parse(raw: u32) -> Option<Instruction> {
 
         // R-type
         // Bit 30 differentiates add/sub and srl/sra
-        opcode::OP => match (funct3, funct7) {
-            (funct3::ADD_SUB, funct7::BASE) => Some(Instruction::add { rd, rs1, rs2 }),
-            (funct3::ADD_SUB, funct7::ALT) => Some(Instruction::sub { rd, rs1, rs2 }),
-            (funct3::SLL, funct7::BASE) => Some(Instruction::sll { rd, rs1, rs2 }),
-            (funct3::SLT, funct7::BASE) => Some(Instruction::slt { rd, rs1, rs2 }),
-            (funct3::SLTU, funct7::BASE) => Some(Instruction::sltu { rd, rs1, rs2 }),
-            (funct3::XOR, funct7::BASE) => Some(Instruction::xor { rd, rs1, rs2 }),
-            (funct3::SRL_SRA, funct7::BASE) => Some(Instruction::srl { rd, rs1, rs2 }),
-            (funct3::SRL_SRA, funct7::ALT) => Some(Instruction::sra { rd, rs1, rs2 }),
-            (funct3::OR, funct7::BASE) => Some(Instruction::or { rd, rs1, rs2 }),
-            (funct3::AND, funct7::BASE) => Some(Instruction::and { rd, rs1, rs2 }),
-            _ => None,
-        },
+        opcode::OP => {
+            if cfg!(not(feature = "disable-safety")) {
+                match (funct3, funct7) {
+                    (funct3::ADD_SUB, funct7::BASE) => Some(Instruction::add { rd, rs1, rs2 }),
+                    (funct3::ADD_SUB, funct7::ALT) => Some(Instruction::sub { rd, rs1, rs2 }),
+                    (funct3::SLL, funct7::BASE) => Some(Instruction::sll { rd, rs1, rs2 }),
+                    (funct3::SLT, funct7::BASE) => Some(Instruction::slt { rd, rs1, rs2 }),
+                    (funct3::SLTU, funct7::BASE) => Some(Instruction::sltu { rd, rs1, rs2 }),
+                    (funct3::XOR, funct7::BASE) => Some(Instruction::xor { rd, rs1, rs2 }),
+                    (funct3::SRL_SRA, funct7::BASE) => Some(Instruction::srl { rd, rs1, rs2 }),
+                    (funct3::SRL_SRA, funct7::ALT) => Some(Instruction::sra { rd, rs1, rs2 }),
+                    (funct3::OR, funct7::BASE) => Some(Instruction::or { rd, rs1, rs2 }),
+                    (funct3::AND, funct7::BASE) => Some(Instruction::and { rd, rs1, rs2 }),
+                    _ => None,
+                }
+            } else {
+                match funct3 {
+                    funct3::ADD_SUB => {
+                        if funct7 == funct7::ALT {
+                            Some(Instruction::sub { rd, rs1, rs2 })
+                        } else {
+                            Some(Instruction::add { rd, rs1, rs2 })
+                        }
+                    }
+                    funct3::SLL => Some(Instruction::sll { rd, rs1, rs2 }),
+                    funct3::SLT => Some(Instruction::slt { rd, rs1, rs2 }),
+                    funct3::SLTU => Some(Instruction::sltu { rd, rs1, rs2 }),
+                    funct3::XOR => Some(Instruction::xor { rd, rs1, rs2 }),
+                    funct3::SRL_SRA => {
+                        if funct7 == funct7::ALT {
+                            Some(Instruction::sra { rd, rs1, rs2 })
+                        } else {
+                            Some(Instruction::srl { rd, rs1, rs2 })
+                        }
+                    }
+                    funct3::OR => Some(Instruction::or { rd, rs1, rs2 }),
+                    funct3::AND => Some(Instruction::and { rd, rs1, rs2 }),
+                    _ => None,
+                }
+            }
+        }
 
         // FENCE
         opcode::FENCE => {
-            if funct3 == funct3::FENCE && rd == 0 && rs1 == 0 {
-                Some(Instruction::fence)
-            } else {
+            if cfg!(not(feature = "disable-safety"))
+                && (funct3 != funct3::FENCE || rd != 0 || rs1 != 0)
+            {
                 None
+            } else {
+                Some(Instruction::fence)
             }
         }
 
@@ -925,8 +962,11 @@ mod tests {
         );
 
         // invalid funct3
-        let raw_invalid = (42 << 20) | (2 << 15) | (1 << 12) | (1 << 7) | 0x67;
-        assert_eq!(parse(raw_invalid), None);
+        #[cfg(not(feature = "disable-safety"))]
+        {
+            let raw_invalid = (42 << 20) | (2 << 15) | (1 << 12) | (1 << 7) | 0x67;
+            assert_eq!(parse(raw_invalid), None);
+        }
     }
 
     fn encode_b(imm: i32, rs1: usize, rs2: usize, funct3: u32) -> u32 {
@@ -1191,8 +1231,12 @@ mod tests {
         );
 
         // slli with non-zero funct7 must fail
-        let raw_slli_invalid = (0x01 << 25) | (5 << 20) | (2 << 15) | (1 << 12) | (1 << 7) | 0x13;
-        assert_eq!(parse(raw_slli_invalid), None);
+        #[cfg(not(feature = "disable-safety"))]
+        {
+            let raw_slli_invalid =
+                (0x01 << 25) | (5 << 20) | (2 << 15) | (1 << 12) | (1 << 7) | 0x13;
+            assert_eq!(parse(raw_slli_invalid), None);
+        }
 
         // srli
         let raw_srli = (0x00 << 25) | (31 << 20) | (2 << 15) | (5 << 12) | (1 << 7) | 0x13;
@@ -1217,8 +1261,12 @@ mod tests {
         );
 
         // srli/srai with invalid funct7
-        let raw_shift_invalid = (0x10 << 25) | (5 << 20) | (2 << 15) | (5 << 12) | (1 << 7) | 0x13;
-        assert_eq!(parse(raw_shift_invalid), None);
+        #[cfg(not(feature = "disable-safety"))]
+        {
+            let raw_shift_invalid =
+                (0x10 << 25) | (5 << 20) | (2 << 15) | (5 << 12) | (1 << 7) | 0x13;
+            assert_eq!(parse(raw_shift_invalid), None);
+        }
     }
 
     #[test]
@@ -1322,18 +1370,24 @@ mod tests {
         }
 
         // Invalid funct7 for add/sub
-        let raw_invalid = (0x01 << 25) | (3 << 20) | (2 << 15) | (0 << 12) | (1 << 7) | 0x33;
-        assert_eq!(parse(raw_invalid), None);
+        #[cfg(not(feature = "disable-safety"))]
+        {
+            let raw_invalid = (0x01 << 25) | (3 << 20) | (2 << 15) | (0 << 12) | (1 << 7) | 0x33;
+            assert_eq!(parse(raw_invalid), None);
+        }
     }
 
     #[test]
     fn test_system_and_fence() {
         assert_eq!(parse(0x0000000F), Some(Instruction::fence));
-        // fence with non-zero funct3 should be None
-        assert_eq!(parse(0x0000100F), None);
-        // fence with non-zero rd or rs1 should be None
-        assert_eq!(parse(0x0000008F), None); // rd = 1
-        assert_eq!(parse(0x0000800F), None); // rs1 = 1
+        #[cfg(not(feature = "disable-safety"))]
+        {
+            // fence with non-zero funct3 should be None
+            assert_eq!(parse(0x0000100F), None);
+            // fence with non-zero rd or rs1 should be None
+            assert_eq!(parse(0x0000008F), None); // rd = 1
+            assert_eq!(parse(0x0000800F), None); // rs1 = 1
+        }
 
         assert_eq!(parse(0x00000073), Some(Instruction::ecall));
         assert_eq!(parse(0x00100073), Some(Instruction::ebreak));
@@ -1992,6 +2046,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "disable-safety"))]
     fn test_compressed_reserved_and_illegal() {
         // 0x0000 is reserved / illegal instruction
         assert_eq!(expand_compressed(0x0000), None);
@@ -2031,5 +2086,12 @@ mod tests {
 
         // c.add with rd == 0 is reserved
         assert_eq!(expand_compressed(0x902e), None);
+    }
+
+    #[test]
+    #[cfg(feature = "disable-safety")]
+    fn test_safety_disabled() {
+        // Under disable-safety, reserved checks are bypassed
+        assert!(expand_compressed(0x6101).is_some());
     }
 }

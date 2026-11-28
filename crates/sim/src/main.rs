@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use object::{Object, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 use sim::cpu::{CPU, Error};
 use sim::instruction::Instruction;
 use sim::memory::{Permissions, bus::Bus};
@@ -109,6 +110,10 @@ fn print_usage() {
     eprintln!("  --elf <PATH>          ELF file containing symbols for debugging");
     eprintln!("  --max-cycles <CYCLES> Maximum cycle limit (default: 0 for unlimited)");
     eprintln!("  --stats               Print execution stats (cycles executed before ebreak)");
+    eprintln!(
+        "  --profile [PATH]      Profile executable section read counts (outputs to file or stdout)"
+    );
+    eprintln!("  --profile2 <PATH>     Profile call/jump graph and section cycles (.dot or .json)");
     eprintln!();
     eprintln!(
         "Values support hex ('0x...'), decimal, and suffixes ('K', 'M', 'G', 'KiB', 'MiB', 'GiB')."
@@ -123,6 +128,9 @@ struct RunConfig {
     elf_path: Option<String>,
     program_path: Option<String>,
     stats: bool,
+    profile: bool,
+    profile_path: Option<String>,
+    profile2_path: Option<String>,
 }
 
 fn parse_u64_with_suffix(s: &str) -> Result<u64, String> {
@@ -237,6 +245,54 @@ fn parse_run_args(args: &[String]) -> Result<RunConfig, String> {
                 _ => return Err(format!("invalid boolean value for --stats: '{}'", val)),
             };
             i += 1;
+        } else if arg == "--profile" {
+            cfg.profile = true;
+            i += 1;
+            let has_following_arg = if cfg.program_path.is_some() {
+                i < args.len()
+            } else {
+                i + 1 < args.len()
+            };
+            if has_following_arg && !args[i].starts_with('-') {
+                cfg.profile_path = Some(args[i].clone());
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            cfg.profile = true;
+            if !val.is_empty() {
+                cfg.profile_path = Some(val.to_string());
+            }
+            i += 1;
+        } else if arg == "--profile2" {
+            i += 1;
+            if i >= args.len() || args[i].starts_with('-') {
+                return Err(
+                    "missing value for --profile2 (expected .dot or .json path)".to_string()
+                );
+            }
+            let val = &args[i];
+            if !val.ends_with(".dot") && !val.ends_with(".json") {
+                return Err(format!(
+                    "--profile2 path '{}' must end with .dot or .json",
+                    val
+                ));
+            }
+            cfg.profile2_path = Some(val.clone());
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--profile2=") {
+            if val.is_empty() {
+                return Err(
+                    "missing value for --profile2 (expected .dot or .json path)".to_string()
+                );
+            }
+            if !val.ends_with(".dot") && !val.ends_with(".json") {
+                return Err(format!(
+                    "--profile2 path '{}' must end with .dot or .json",
+                    val
+                ));
+            }
+            cfg.profile2_path = Some(val.to_string());
+            i += 1;
         } else if arg == "-h" || arg == "--help" {
             print_usage();
             process::exit(0);
@@ -266,9 +322,11 @@ fn create_bus(cfg: &RunConfig, program_bytes: Option<&[u8]>) -> Result<(Bus, u32
 
     let flash_origin = defs
         .iter()
-        .find(|d| d.name.eq_ignore_ascii_case("FLASH"))
+        .find(|d| d.name.eq_ignore_ascii_case("FLASH") || d.name.eq_ignore_ascii_case("IFLASH"))
         .map(|d| d.origin)
-        .ok_or_else(|| "missing required memory region 'FLASH' in memory.ld".to_string())?;
+        .ok_or_else(|| {
+            "missing required memory region 'FLASH' (or 'IFLASH') in memory.ld".to_string()
+        })?;
 
     if !defs
         .iter()
@@ -307,9 +365,42 @@ fn execute_run(cfg: &RunConfig) -> Result<(), String> {
         return Err("program file is empty".to_string());
     }
 
+    let is_elf = bytes.starts_with(b"\x7fELF");
+    let elf_file_path = cfg
+        .elf_path
+        .as_deref()
+        .or_else(|| if is_elf { Some(path) } else { None });
+
     let (mut bus, flash_origin) = create_bus(cfg, Some(&bytes))?;
+    if cfg.profile {
+        if elf_file_path.is_none() {
+            return Err("--profile requires --elf <PATH>".to_string());
+        }
+        bus.enable_profiling();
+    }
+    if cfg.profile2_path.is_some() && elf_file_path.is_none() {
+        return Err("--profile2 requires --elf <PATH>".to_string());
+    }
+    let mut profile2_tracker = if cfg.profile2_path.is_some() {
+        let elf_path = elf_file_path.unwrap();
+        Some(Profile2Tracker::new_from_elf(elf_path)?)
+    } else {
+        None
+    };
+
+    let elf_entry = if is_elf {
+        object::read::elf::ElfFile32::<object::Endianness>::parse(&bytes[..])
+            .ok()
+            .map(|elf| {
+                use object::read::elf::FileHeader;
+                elf.elf_header().e_entry(elf.endian()) as u32
+            })
+    } else {
+        None
+    };
+
     let mut cpu = CPU::new();
-    let entry_pc = cfg.entry.unwrap_or(flash_origin);
+    let entry_pc = cfg.entry.or(elf_entry).unwrap_or(flash_origin);
     cpu.set_pc(entry_pc);
 
     let mut cycles_executed = 0u64;
@@ -323,14 +414,27 @@ fn execute_run(cfg: &RunConfig) -> Result<(), String> {
             ));
         }
 
-        match cpu.step(&mut bus) {
-            Ok(_) => {
+        let old_pc = cpu.get_pc();
+        match cpu.step_with_len(&mut bus) {
+            Ok((instr, step)) => {
                 cycles_executed += 1;
+                if let Some(ref mut tracker) = profile2_tracker {
+                    let new_pc = cpu.get_pc();
+                    tracker.on_step(old_pc, new_pc, step, &instr);
+                }
             }
             Err(Error::Ebreak) => {
                 let _ = std::io::stdout().flush();
                 if cfg.stats {
                     println!("Cycles executed before ebreak: {}", cycles_executed);
+                }
+                if cfg.profile {
+                    let elf_path = cfg.elf_path.as_deref().unwrap();
+                    generate_profile(&bus, elf_path, cfg.profile_path.as_deref())?;
+                }
+                if let Some(ref mut tracker) = profile2_tracker {
+                    tracker.flush_remaining_stack();
+                    tracker.write_output(cfg.profile2_path.as_deref().unwrap(), cycles_executed)?;
                 }
                 let exit_code = cpu.read_reg(10);
                 if exit_code != 0 {
@@ -343,6 +447,14 @@ fn execute_run(cfg: &RunConfig) -> Result<(), String> {
             }
             Err(Error::Ecall) => {
                 let _ = std::io::stdout().flush();
+                if cfg.profile {
+                    let elf_path = cfg.elf_path.as_deref().unwrap();
+                    generate_profile(&bus, elf_path, cfg.profile_path.as_deref())?;
+                }
+                if let Some(ref mut tracker) = profile2_tracker {
+                    tracker.flush_remaining_stack();
+                    tracker.write_output(cfg.profile2_path.as_deref().unwrap(), cycles_executed)?;
+                }
                 let exit_code = cpu.read_reg(10);
                 if exit_code != 0 {
                     return Err(format!(
@@ -361,6 +473,379 @@ fn execute_run(cfg: &RunConfig) -> Result<(), String> {
                 ));
             }
         }
+    }
+}
+
+fn generate_profile(bus: &Bus, elf_path: &str, output_path: Option<&str>) -> Result<(), String> {
+    let bytes =
+        fs::read(elf_path).map_err(|e| format!("failed to read ELF '{}': {}", elf_path, e))?;
+    let file = object::File::parse(&*bytes)
+        .map_err(|e| format!("failed to parse ELF '{}': {}", elf_path, e))?;
+
+    let mut section_reads: Vec<(String, u64)> = Vec::new();
+
+    for sec in file.sections() {
+        if sec.kind() != SectionKind::Text || sec.size() == 0 {
+            continue;
+        }
+        if let Ok(name) = sec.name() {
+            let addr = sec.address() as u32;
+            let size = sec.size() as u32;
+            let reads = bus.section_read_count(addr, size);
+            section_reads.push((name.to_string(), reads));
+        }
+    }
+
+    // Sort descending by total_reads; stable sort preserves original section order for ties
+    section_reads.sort_by_key(|b| std::cmp::Reverse(b.1));
+
+    let mut out = String::new();
+    for (name, reads) in section_reads {
+        out.push_str(&format!("{} {}\n", name, reads));
+    }
+
+    if let Some(path) = output_path {
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(p, out).map_err(|e| format!("failed to write profile to '{}': {}", path, e))?;
+    } else {
+        print!("{}", out);
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ExecSection {
+    name: String,
+    addr: u32,
+    size: u32,
+}
+
+#[derive(Debug, Clone)]
+struct CallStackFrame {
+    from_sec: usize,
+    to_sec: usize,
+    expected_return_pc: u32,
+    is_call_insn: bool,
+}
+
+struct Profile2Tracker {
+    sections: Vec<ExecSection>,
+    self_counts: Vec<u64>,
+    call_edges: HashMap<(usize, usize), u64>,
+    jump_edges: HashMap<(usize, usize), u64>,
+    stack: Vec<CallStackFrame>,
+}
+
+fn pct_scale_color(pct: f64) -> String {
+    if pct <= 0.0 || pct.is_nan() {
+        return "#ffffff".to_string();
+    }
+    let t = (pct / 100.0).clamp(0.0, 1.0);
+    let gb = (255.0 * (1.0 - t)).round() as u8;
+    format!("#ff{:02x}{:02x}", gb, gb)
+}
+
+impl Profile2Tracker {
+    pub fn new_from_elf(elf_path: &str) -> Result<Self, String> {
+        let bytes =
+            fs::read(elf_path).map_err(|e| format!("failed to read ELF '{}': {}", elf_path, e))?;
+        let file = object::File::parse(&*bytes)
+            .map_err(|e| format!("failed to parse ELF '{}': {}", elf_path, e))?;
+
+        let mut sections: Vec<ExecSection> = Vec::new();
+        for sec in file.sections() {
+            if sec.kind() != SectionKind::Text || sec.size() == 0 {
+                continue;
+            }
+            if let Ok(name) = sec.name() {
+                let addr = sec.address() as u32;
+                let size = sec.size() as u32;
+                sections.push(ExecSection {
+                    name: name.to_string(),
+                    addr,
+                    size,
+                });
+            }
+        }
+
+        // Sort sections by start address ascending
+        sections.sort_by_key(|s| s.addr);
+
+        let count = sections.len();
+        Ok(Self {
+            sections,
+            self_counts: vec![0; count],
+            call_edges: HashMap::new(),
+            jump_edges: HashMap::new(),
+            stack: Vec::new(),
+        })
+    }
+
+    pub fn find_section(&self, pc: u32) -> Option<usize> {
+        let idx = self.sections.partition_point(|s| s.addr <= pc);
+        if idx > 0 {
+            let sec_idx = idx - 1;
+            let s = &self.sections[sec_idx];
+            if pc < s.addr.saturating_add(s.size) {
+                return Some(sec_idx);
+            }
+        }
+        None
+    }
+
+    pub fn on_step(&mut self, old_pc: u32, new_pc: u32, step: u32, instr: &Instruction) {
+        let old_sec = self.find_section(old_pc);
+        let new_sec = self.find_section(new_pc);
+
+        if let (Some(x), Some(y)) = (old_sec, new_sec) {
+            if x == y {
+                self.self_counts[x] += 1;
+            } else {
+                // Inter-section transition: x -> y
+                // Check if this is a return to an expected return address on stack
+                if let Some(match_idx) = self
+                    .stack
+                    .iter()
+                    .rposition(|f| f.from_sec == y && f.expected_return_pc == new_pc)
+                {
+                    // Bypassed frames did not return to their expected address
+                    let num_bypassed = self.stack.len() - (match_idx + 1);
+                    for _ in 0..num_bypassed {
+                        let bypassed = self.stack.pop().unwrap();
+                        *self
+                            .jump_edges
+                            .entry((bypassed.from_sec, bypassed.to_sec))
+                            .or_insert(0) += 1;
+                    }
+                    // The matched frame returned to its caller at the expected return address
+                    let matched = self.stack.pop().unwrap();
+                    *self
+                        .call_edges
+                        .entry((matched.from_sec, matched.to_sec))
+                        .or_insert(0) += 1;
+                    // Return transition itself is not recorded
+                } else {
+                    // Not a return; push onto stack
+                    let is_call_insn = matches!(
+                        instr,
+                        Instruction::jal { rd, .. } | Instruction::jalr { rd, .. } if *rd != 0
+                    );
+                    self.stack.push(CallStackFrame {
+                        from_sec: x,
+                        to_sec: y,
+                        expected_return_pc: old_pc.wrapping_add(step),
+                        is_call_insn,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn flush_remaining_stack(&mut self) {
+        while let Some(frame) = self.stack.pop() {
+            if frame.is_call_insn {
+                *self
+                    .call_edges
+                    .entry((frame.from_sec, frame.to_sec))
+                    .or_insert(0) += 1;
+            } else {
+                *self
+                    .jump_edges
+                    .entry((frame.from_sec, frame.to_sec))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    pub fn to_dot(&self, total_cycles: u64) -> String {
+        let mut out = String::from("digraph Profile2 {\n");
+        out.push_str("    node [shape=box, style=\"rounded,filled\", fontname=\"monospace\", fontcolor=\"#000000\"];\n");
+        out.push_str("    edge [fontname=\"monospace\", fontcolor=\"#000000\"];\n\n");
+
+        // Identify active sections: self_counts[i] > 0 or incident in call/jump edges
+        let mut active_indices = HashSet::new();
+        for (i, &cnt) in self.self_counts.iter().enumerate() {
+            if cnt > 0 {
+                active_indices.insert(i);
+            }
+        }
+        for &(u, v) in self.call_edges.keys() {
+            active_indices.insert(u);
+            active_indices.insert(v);
+        }
+        for &(u, v) in self.jump_edges.keys() {
+            active_indices.insert(u);
+            active_indices.insert(v);
+        }
+
+        let mut sorted_active: Vec<usize> = active_indices.into_iter().collect();
+        sorted_active.sort_by_key(|&idx| &self.sections[idx].name);
+
+        let total_nodes_size: u64 = sorted_active
+            .iter()
+            .map(|&idx| self.sections[idx].size as u64)
+            .sum();
+
+        for idx in sorted_active {
+            let name = &self.sections[idx].name;
+            let count = self.self_counts[idx];
+            let size = self.sections[idx].size;
+            let pct = if total_cycles > 0 {
+                (count as f64 / total_cycles as f64) * 100.0
+            } else {
+                0.0
+            };
+            let size_pct = if total_nodes_size > 0 {
+                (size as f64 / total_nodes_size as f64) * 100.0
+            } else {
+                0.0
+            };
+            let color = pct_scale_color(pct);
+            out.push_str(&format!(
+                "    \"{}\" [label=\"{}\\n{} | {:.2}%\\n{} B | {:.2}%\", style=\"rounded,filled\", fillcolor=\"{}\", fontcolor=\"#000000\"];\n",
+                name, name, count, pct, size, size_pct, color
+            ));
+        }
+
+        out.push('\n');
+
+        // Sort call edges deterministically
+        let mut call_list: Vec<((usize, usize), u64)> =
+            self.call_edges.iter().map(|(&k, &v)| (k, v)).collect();
+        call_list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| self.sections[a.0.0].name.cmp(&self.sections[b.0.0].name))
+                .then_with(|| self.sections[a.0.1].name.cmp(&self.sections[b.0.1].name))
+        });
+
+        for ((from_idx, to_idx), count) in call_list {
+            if count > 0 {
+                out.push_str(&format!(
+                    "    \"{}\" -> \"{}\" [style=solid, label=\"{}\", fontcolor=\"#000000\"];\n",
+                    self.sections[from_idx].name, self.sections[to_idx].name, count
+                ));
+            }
+        }
+
+        // Sort jump edges deterministically
+        let mut jump_list: Vec<((usize, usize), u64)> =
+            self.jump_edges.iter().map(|(&k, &v)| (k, v)).collect();
+        jump_list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| self.sections[a.0.0].name.cmp(&self.sections[b.0.0].name))
+                .then_with(|| self.sections[a.0.1].name.cmp(&self.sections[b.0.1].name))
+        });
+
+        for ((from_idx, to_idx), count) in jump_list {
+            if count > 0 {
+                out.push_str(&format!(
+                    "    \"{}\" -> \"{}\" [style=dashed, label=\"{}\", fontcolor=\"#000000\"];\n",
+                    self.sections[from_idx].name, self.sections[to_idx].name, count
+                ));
+            }
+        }
+
+        out.push_str("}\n");
+        out
+    }
+
+    pub fn to_json(&self, total_cycles: u64) -> String {
+        let mut out = String::from("{\n");
+        out.push_str(&format!("  \"total_cycles\": {},\n", total_cycles));
+        let total_size: u64 = self.sections.iter().map(|s| s.size as u64).sum();
+        out.push_str(&format!("  \"total_size\": {},\n", total_size));
+        out.push_str("  \"sections\": {\n");
+
+        for (i, sec) in self.sections.iter().enumerate() {
+            let count = self.self_counts[i];
+            let pct = if total_cycles > 0 {
+                count as f64 / total_cycles as f64
+            } else {
+                0.0
+            };
+            let size_pct = if total_size > 0 {
+                sec.size as f64 / total_size as f64
+            } else {
+                0.0
+            };
+            let comma = if i + 1 < self.sections.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    \"{}\": {{\n      \"address\": {},\n      \"size\": {},\n      \"size_percentage\": {:.6},\n      \"executions\": {},\n      \"percentage\": {:.6}\n    }}{}\n",
+                sec.name, sec.addr, sec.size, size_pct, count, pct, comma
+            ));
+        }
+        out.push_str("  },\n");
+
+        // calls
+        out.push_str("  \"calls\": [\n");
+        let mut call_list: Vec<((usize, usize), u64)> = self
+            .call_edges
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        call_list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| self.sections[a.0.0].name.cmp(&self.sections[b.0.0].name))
+                .then_with(|| self.sections[a.0.1].name.cmp(&self.sections[b.0.1].name))
+        });
+        for (i, ((from_idx, to_idx), count)) in call_list.iter().enumerate() {
+            let comma = if i + 1 < call_list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {{\n      \"from\": \"{}\",\n      \"to\": \"{}\",\n      \"count\": {}\n    }}{}\n",
+                self.sections[*from_idx].name, self.sections[*to_idx].name, count, comma
+            ));
+        }
+        out.push_str("  ],\n");
+
+        // jumps
+        out.push_str("  \"jumps\": [\n");
+        let mut jump_list: Vec<((usize, usize), u64)> = self
+            .jump_edges
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .filter(|(_, c)| *c > 0)
+            .collect();
+        jump_list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| self.sections[a.0.0].name.cmp(&self.sections[b.0.0].name))
+                .then_with(|| self.sections[a.0.1].name.cmp(&self.sections[b.0.1].name))
+        });
+        for (i, ((from_idx, to_idx), count)) in jump_list.iter().enumerate() {
+            let comma = if i + 1 < jump_list.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    {{\n      \"from\": \"{}\",\n      \"to\": \"{}\",\n      \"count\": {}\n    }}{}\n",
+                self.sections[*from_idx].name, self.sections[*to_idx].name, count, comma
+            ));
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+        out
+    }
+
+    pub fn write_output(&self, path: &str, total_cycles: u64) -> Result<(), String> {
+        let content = if path.ends_with(".dot") {
+            self.to_dot(total_cycles)
+        } else if path.ends_with(".json") {
+            self.to_json(total_cycles)
+        } else {
+            return Err(format!(
+                "unsupported output format for '{}' (expected .dot or .json)",
+                path
+            ));
+        };
+
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(p, content)
+            .map_err(|e| format!("failed to write profile2 to '{}': {}", path, e))?;
+        Ok(())
     }
 }
 
@@ -898,7 +1383,13 @@ fn execute_debug(cfg: &RunConfig) -> Result<(), String> {
         );
     };
 
-    let symbols = if let Some(ref elf_file) = cfg.elf_path {
+    let is_elf = bytes.starts_with(b"\x7fELF");
+    let elf_file_path = cfg
+        .elf_path
+        .as_deref()
+        .or_else(|| if is_elf { Some(path) } else { None });
+
+    let symbols = if let Some(elf_file) = elf_file_path {
         match load_symbols_from_elf(elf_file) {
             Ok(syms) => {
                 println!("Loaded {} symbols from '{}'", syms.len(), elf_file);
@@ -913,11 +1404,22 @@ fn execute_debug(cfg: &RunConfig) -> Result<(), String> {
         HashMap::new()
     };
 
+    let elf_entry = if is_elf {
+        object::read::elf::ElfFile32::<object::Endianness>::parse(&bytes[..])
+            .ok()
+            .map(|elf| {
+                use object::read::elf::FileHeader;
+                elf.elf_header().e_entry(elf.endian()) as u32
+            })
+    } else {
+        None
+    };
+
     let mut symbol_list: Vec<(u32, String)> =
         symbols.iter().map(|(k, v)| (*v, k.clone())).collect();
     symbol_list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let entry_pc = cfg.entry.unwrap_or_else(|| {
+    let entry_pc = cfg.entry.or(elf_entry).unwrap_or_else(|| {
         symbols
             .get("__sseocb_i_entry")
             .or_else(|| symbols.get("__sseocb_native_entry"))
@@ -1739,5 +2241,140 @@ mod tests {
         let args4 = vec!["prog.bin".to_string()];
         let cfg4 = parse_run_args(&args4).unwrap();
         assert!(!cfg4.stats);
+    }
+
+    #[test]
+    fn test_parse_run_args_profile2() {
+        let args = vec![
+            "--memory-ld".to_string(),
+            "mem.ld".to_string(),
+            "--profile2".to_string(),
+            "out.dot".to_string(),
+            "prog.bin".to_string(),
+        ];
+        let cfg = parse_run_args(&args).unwrap();
+        assert_eq!(cfg.profile2_path, Some("out.dot".to_string()));
+
+        let args2 = vec![
+            "--memory-ld".to_string(),
+            "mem.ld".to_string(),
+            "--profile2=graph.json".to_string(),
+            "prog.bin".to_string(),
+        ];
+        let cfg2 = parse_run_args(&args2).unwrap();
+        assert_eq!(cfg2.profile2_path, Some("graph.json".to_string()));
+
+        // Invalid extension
+        let args_bad_ext = vec![
+            "--profile2".to_string(),
+            "out.txt".to_string(),
+            "prog.bin".to_string(),
+        ];
+        assert!(parse_run_args(&args_bad_ext).is_err());
+
+        // Missing value
+        let args_missing = vec!["--profile2".to_string()];
+        assert!(parse_run_args(&args_missing).is_err());
+    }
+
+    #[test]
+    fn test_profile2_tracker_logic() {
+        let sections = vec![
+            ExecSection {
+                name: ".text._start".to_string(),
+                addr: 0x1000,
+                size: 0x100,
+            },
+            ExecSection {
+                name: ".text.foo".to_string(),
+                addr: 0x1100,
+                size: 0x100,
+            },
+            ExecSection {
+                name: ".text.bar".to_string(),
+                addr: 0x1200,
+                size: 0x100,
+            },
+        ];
+        let mut tracker = Profile2Tracker {
+            sections,
+            self_counts: vec![0; 3],
+            call_edges: HashMap::new(),
+            jump_edges: HashMap::new(),
+            stack: Vec::new(),
+        };
+
+        let dummy_instr = Instruction::addi {
+            rd: 0,
+            rs1: 0,
+            imm: 0,
+        };
+        let call_instr = Instruction::jal { rd: 1, imm: 0x100 };
+        let ret_instr = Instruction::jalr {
+            rd: 0,
+            rs1: 1,
+            imm: 0,
+        };
+        let jump_instr = Instruction::jal { rd: 0, imm: 0x100 };
+
+        // 1. Step within _start (0x1000 -> 0x1004)
+        tracker.on_step(0x1000, 0x1004, 4, &dummy_instr);
+        assert_eq!(tracker.self_counts[0], 1);
+
+        // 2. _start (0x1004) calls foo (0x1100), expected return 0x1008
+        tracker.on_step(0x1004, 0x1100, 4, &call_instr);
+        assert_eq!(tracker.stack.len(), 1);
+        assert_eq!(tracker.stack[0].from_sec, 0);
+        assert_eq!(tracker.stack[0].to_sec, 1);
+        assert_eq!(tracker.stack[0].expected_return_pc, 0x1008);
+
+        // 3. Step within foo (0x1100 -> 0x1104)
+        tracker.on_step(0x1100, 0x1104, 4, &dummy_instr);
+        assert_eq!(tracker.self_counts[1], 1);
+
+        // 4. foo (0x1104) jumps/tail-calls bar (0x1200) without linking (rd=0)
+        tracker.on_step(0x1104, 0x1200, 4, &jump_instr);
+        assert_eq!(tracker.stack.len(), 2);
+
+        // 5. bar (0x1200) returns directly to _start at 0x1008
+        tracker.on_step(0x1200, 0x1008, 4, &ret_instr);
+        // Stack should now be empty:
+        // - foo->bar was bypassed, counted as jump
+        // - _start->foo returned, counted as call
+        // - bar->_start is return, not counted
+        assert_eq!(tracker.stack.len(), 0);
+        assert_eq!(tracker.call_edges.get(&(0, 1)), Some(&1));
+        assert_eq!(tracker.jump_edges.get(&(1, 2)), Some(&1));
+        assert_eq!(tracker.call_edges.get(&(2, 0)), None);
+        assert_eq!(tracker.jump_edges.get(&(2, 0)), None);
+
+        // 6. Test dot generation
+        let dot = tracker.to_dot(10);
+        assert!(dot.contains("\".text._start\" [label=\".text._start\\n1 | 10.00%\\n256 B | 33.33%\", style=\"rounded,filled\", fillcolor=\"#ffe6e6\", fontcolor=\"#000000\"];"));
+        assert!(dot.contains("\".text.foo\" [label=\".text.foo\\n1 | 10.00%\\n256 B | 33.33%\", style=\"rounded,filled\", fillcolor=\"#ffe6e6\", fontcolor=\"#000000\"];"));
+        assert!(dot.contains(
+            "\".text._start\" -> \".text.foo\" [style=solid, label=\"1\", fontcolor=\"#000000\"];"
+        ));
+        assert!(dot.contains(
+            "\".text.foo\" -> \".text.bar\" [style=dashed, label=\"1\", fontcolor=\"#000000\"];"
+        ));
+
+        // 7. Test json generation
+        let json = tracker.to_json(10);
+        assert!(json.contains("\"total_cycles\": 10"));
+        assert!(json.contains("\"total_size\": 768"));
+        assert!(json.contains("\".text._start\":"));
+        assert!(json.contains("\"size_percentage\": 0.333333"));
+        assert!(json.contains("\"from\": \".text._start\""));
+        assert!(json.contains("\"from\": \".text.foo\""));
+    }
+
+    #[test]
+    fn test_pct_scale_color() {
+        assert_eq!(pct_scale_color(0.0), "#ffffff");
+        assert_eq!(pct_scale_color(-5.0), "#ffffff");
+        assert_eq!(pct_scale_color(50.0), "#ff8080");
+        assert_eq!(pct_scale_color(100.0), "#ff0000");
+        assert_eq!(pct_scale_color(150.0), "#ff0000");
     }
 }

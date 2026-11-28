@@ -9,14 +9,14 @@ unsafe extern "C" {
 }
 
 pub fn read_guest_reg(reg: usize) -> u32 {
-    if reg >= 16 {
+    if cfg!(not(feature = "disable-safety")) && reg >= 16 {
         crate::asm::crash();
     }
     unsafe { __sseocb_i_read_guest_reg(reg as u32) }
 }
 
 pub fn write_guest_reg(reg: usize, value: u32) {
-    if reg >= 16 {
+    if cfg!(not(feature = "disable-safety")) && reg >= 16 {
         crate::asm::crash();
     }
     unsafe { __sseocb_i_write_guest_reg(reg as u32, value) }

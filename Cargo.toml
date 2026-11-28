@@ -16,32 +16,30 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
+[profile.release.package.sim]
+opt-level = 3
+codegen-units = 1
+
 [profile.release.package.int]
-opt-level = "s"
+opt-level = "z"
 codegen-units = 1
 strip = true
 
 [profile.release.package.rv32-isa]
-opt-level = "s"
+opt-level = "z"
 strip = true
 
-[profile.release.package.blaris-decompress]
-opt-level = 3
-codegen-units = 1
-strip = true
-
-[profile.release.package.blaris-core]
-opt-level = 3
-codegen-units = 1
+[profile.release.package.rvc-transcode]
+opt-level = "z"
 strip = true
 
 [profile.release.package.graemi-decompress]
-opt-level = 3
+opt-level = 2
 codegen-units = 1
 strip = true
 
 [profile.release.package.graemi-core]
-opt-level = 3
+opt-level = 2
 codegen-units = 1
 strip = true
 

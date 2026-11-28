@@ -77,9 +77,13 @@ impl CPU {
     }
 
     pub fn step(&mut self, bus: &mut bus::Bus) -> Result<Instruction> {
+        self.step_with_len(bus).map(|(instr, _)| instr)
+    }
+
+    pub fn step_with_len(&mut self, bus: &mut bus::Bus) -> Result<(Instruction, u32)> {
         let (instr, step) = self.fetch_with_step(bus)?;
         self.execute_with_step(instr, step, bus)?;
-        Ok(instr)
+        Ok((instr, step))
     }
 
     pub fn execute(&mut self, instr: Instruction, bus: &mut bus::Bus) -> Result<()> {

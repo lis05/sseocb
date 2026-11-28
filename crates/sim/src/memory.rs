@@ -50,6 +50,7 @@ impl Permissions {
 
 pub mod region {
     use super::Permissions;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[derive(Debug, Eq, PartialEq, Copy, Clone)]
     pub enum Error {
@@ -70,6 +71,7 @@ pub mod region {
         data: Vec<u8>,
         on_read: Option<ReadCallback>,
         on_write: Option<WriteCallback>,
+        pub(crate) read_counts: Option<Vec<AtomicU64>>,
     }
 
     impl std::fmt::Debug for Region {
@@ -81,6 +83,7 @@ pub mod region {
                 .field("permissions", &self.permissions)
                 .field("has_read_proxy", &self.on_read.is_some())
                 .field("has_write_proxy", &self.on_write.is_some())
+                .field("profiling_enabled", &self.read_counts.is_some())
                 .finish()
         }
     }
@@ -104,6 +107,7 @@ pub mod region {
                 data,
                 on_read: None,
                 on_write: None,
+                read_counts: None,
             })
         }
 
@@ -124,7 +128,20 @@ pub mod region {
                 data,
                 on_read: None,
                 on_write: None,
+                read_counts: None,
             }
+        }
+
+        pub fn enable_profiling(&mut self) {
+            let counts = (0..self.length).map(|_| AtomicU64::new(0)).collect();
+            self.read_counts = Some(counts);
+        }
+
+        pub fn read_count(&self, address: u32) -> u64 {
+            if let (Ok(offset), Some(counts)) = (self.get_offset(address, 1), &self.read_counts) {
+                return counts[offset].load(Ordering::Relaxed);
+            }
+            0
         }
 
         pub fn with_read_proxy(
@@ -180,6 +197,12 @@ pub mod region {
                 return Err(Error::PermissionsViolation);
             }
 
+            if let Some(ref counts) = self.read_counts {
+                for c in &counts[offset..offset + buf.len()] {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
             if let Some(ref cb) = self.on_read {
                 cb(address, buf)
             } else {
@@ -201,6 +224,12 @@ pub mod region {
                 self.data[offset..][..buf.len()].copy_from_slice(buf);
                 Ok(())
             }
+        }
+
+        pub fn load(&mut self, address: u32, buf: &[u8]) -> Result<()> {
+            let offset = self.get_offset(address, buf.len())?;
+            self.data[offset..offset + buf.len()].copy_from_slice(buf);
+            Ok(())
         }
 
         pub fn to_linker_entry(&self) -> String {
@@ -268,6 +297,45 @@ pub mod bus {
             Some(self.regions.swap_remove(index))
         }
 
+        pub fn enable_profiling(&mut self) {
+            for region in &mut self.regions {
+                if region.permissions().execute {
+                    region.enable_profiling();
+                }
+            }
+        }
+
+        pub fn read_count(&self, address: u32) -> u64 {
+            for region in &self.regions {
+                if address >= region.base() && address < region.end() {
+                    return region.read_count(address);
+                }
+            }
+            0
+        }
+
+        pub fn section_read_count(&self, address: u32, size: u32) -> u64 {
+            let mut total = 0u64;
+            for region in &self.regions {
+                let r_end = region.end();
+                let r_base = region.base();
+                if address < r_end && address.saturating_add(size) > r_base {
+                    let start = address.max(r_base);
+                    let end = address.saturating_add(size).min(r_end);
+                    if start < end {
+                        let start_off = (start - r_base) as usize;
+                        let end_off = (end - r_base) as usize;
+                        if let Some(ref counts) = region.read_counts {
+                            for c in &counts[start_off..end_off] {
+                                total += c.load(std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+            total
+        }
+
         pub fn read(&self, address: u32, buf: &mut [u8], min_perms: Permissions) -> Result<()> {
             let region = self
                 .regions
@@ -324,34 +392,76 @@ pub mod bus {
             self.write(address, &val.to_le_bytes())
         }
 
+        pub fn load(&mut self, mut address: u32, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let region = self
+                    .regions
+                    .iter_mut()
+                    .find(|r| address >= r.base() && address < r.end())
+                    .ok_or(Error::AddressViolation)?;
+                let available = (region.end() - address) as usize;
+                let chunk_len = buf.len().min(available);
+                region.load(address, &buf[..chunk_len])?;
+                address += chunk_len as u32;
+                buf = &buf[chunk_len..];
+            }
+            Ok(())
+        }
+
+        fn load_elf_into_bus(&mut self, bytes: &[u8]) -> std::result::Result<(), String> {
+            use object::Endianness;
+            use object::elf::PT_LOAD;
+            use object::read::elf::ElfFile32;
+            use object::read::elf::FileHeader;
+
+            let elf = ElfFile32::<Endianness>::parse(bytes)
+                .map_err(|e| format!("failed to parse ELF file: {}", e))?;
+            let endian = elf.endian();
+            let phdrs = elf
+                .elf_header()
+                .program_headers(endian, bytes)
+                .map_err(|e| format!("failed to read ELF program headers: {}", e))?;
+            for phdr in phdrs {
+                if phdr.p_type.get(endian) == PT_LOAD {
+                    let paddr = phdr.p_paddr.get(endian);
+                    let vaddr = phdr.p_vaddr.get(endian);
+                    let offset = phdr.p_offset.get(endian) as usize;
+                    let filesz = phdr.p_filesz.get(endian) as usize;
+                    if filesz > 0 {
+                        if offset + filesz > bytes.len() {
+                            return Err(format!(
+                                "ELF segment at offset 0x{:x} with size 0x{:x} exceeds file size ({} bytes)",
+                                offset,
+                                filesz,
+                                bytes.len()
+                            ));
+                        }
+                        let seg_data = &bytes[offset..offset + filesz];
+                        let target = if paddr != 0 { paddr } else { vaddr };
+                        if self
+                            .regions
+                            .iter()
+                            .any(|r| target >= r.base() && target < r.end())
+                        {
+                            self.load(target, seg_data).map_err(|e| {
+                                format!("failed to load ELF segment at 0x{:08x}: {:?}", target, e)
+                            })?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
         pub fn from_memory_defs(
             defs: &[MemoryRegionDef],
             program_bytes: Option<&[u8]>,
         ) -> std::result::Result<Self, String> {
             let mut bus = Bus::new();
-            let mut flash_loaded = false;
 
             for def in defs {
                 let is_uart = def.name.eq_ignore_ascii_case("UART");
-                let is_flash = def.name.eq_ignore_ascii_case("FLASH");
-
-                let data = if is_flash {
-                    let mut data = vec![0u8; def.length as usize];
-                    if let Some(bytes) = program_bytes {
-                        if bytes.len() > data.len() {
-                            return Err(format!(
-                                "program size ({} bytes) exceeds FLASH region length ({} bytes)",
-                                bytes.len(),
-                                data.len()
-                            ));
-                        }
-                        data[..bytes.len()].copy_from_slice(bytes);
-                        flash_loaded = true;
-                    }
-                    data
-                } else {
-                    vec![0u8; def.length as usize]
-                };
+                let data = vec![0u8; def.length as usize];
 
                 let mut region = Region::try_new(&def.name, def.origin, def.permissions, data)
                     .map_err(|e| format!("failed to create region '{}': {:?}", def.name, e))?;
@@ -375,11 +485,31 @@ pub mod bus {
 
             if let Some(bytes) = program_bytes
                 && !bytes.is_empty()
-                && !flash_loaded
             {
-                return Err(
-                    "cannot load program bytes: no FLASH region defined in memory.ld".to_string(),
-                );
+                if bytes.starts_with(b"\x7fELF") {
+                    bus.load_elf_into_bus(bytes)?;
+                } else {
+                    let flash_def = defs
+                        .iter()
+                        .find(|d| {
+                            d.name.eq_ignore_ascii_case("FLASH")
+                                || d.name.eq_ignore_ascii_case("IFLASH")
+                        })
+                        .ok_or_else(|| {
+                            "cannot load program bytes: no FLASH (or IFLASH) region defined in memory.ld".to_string()
+                        })?;
+
+                    if bytes.len() > flash_def.length as usize {
+                        return Err(format!(
+                            "program size ({} bytes) exceeds {} region length ({} bytes)",
+                            bytes.len(),
+                            flash_def.name,
+                            flash_def.length
+                        ));
+                    }
+                    bus.load(flash_def.origin, bytes)
+                        .map_err(|e| format!("failed to load program bytes: {:?}", e))?;
+                }
             }
 
             Ok(bus)
@@ -1178,6 +1308,24 @@ mod tests {
             let prog = [0x93, 0x00, 0x00, 0x00]; // nop
             let bus = Bus::from_memory_defs(&defs, Some(&prog)).unwrap();
             assert_eq!(bus.read_u32(0x0010_0000, Permissions::RX), Ok(0x0000_0093));
+        }
+
+        #[test]
+        fn test_from_memory_defs_iflash_and_dflash() {
+            let script = r#"
+                MEMORY
+                {
+                    IFLASH (rx) : org = 0x42000000, len = 4M
+                    DFLASH (r)  : org = 0x3C000000, len = 4M
+                    RAM    (rwx): org = 0x3FC80000, len = 300K
+                    STACK  (rw) : org = 0x3FCD0000, len = 8K
+                    UART   (rw) : org = 0x60000000, len = 4
+                }
+            "#;
+            let defs = parse_memory_section(script).unwrap();
+            let prog = [0x13, 0x05, 0x55, 0x00]; // addi a0, x0, 5
+            let bus = Bus::from_memory_defs(&defs, Some(&prog)).unwrap();
+            assert_eq!(bus.read_u32(0x4200_0000, Permissions::RX), Ok(0x0055_0513));
         }
 
         #[test]

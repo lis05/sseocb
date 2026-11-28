@@ -1,0 +1,44 @@
+GN-Splitter can split symbols between guest and native code, allowing critical and
+heavy code to execute natively while keeping most of code compressed.
+
+=======
+
+Input is a graph. Each node is a symbol, initially in guest mode. There is a starting
+node (__sseocb_i_entry). Nodes are connected by edgs of two kinds: calls (X => Y,
+calls Y and later returns) and jumps (X -> Y, goes to Y).
+
+GN-Splitter also receives a size budget, T, which dictates how much of code can be
+moved to native mode. The task is to maximize performance gains, while staying under
+Z budget, and also making sure that interpreter stack never overflows.
+
+X -=> Y edges (both calls and jumps) are very cheap when X is in guest mode. However,
+if X is in native mode and Y is in guest mode, X -=> Y becomes very expensive, as
+the interpreter must create a 64-byte stack frame (to save all registers), which can
+exhaust the interpreter stack.
+
+This means that any sort of loop like X -=> Y -=> Z -=> X can potentially be executed
+any number of times, requireing infinite stack.
+
+For this reason, all lopps must be reduced. The first stage of GN-Splitter is to do a
+strongly connected components reduction. After it, we will end up with an acyclic
+graph, which means that stack usage is limited and can be easily determined.
+
+After SCC reduction, all edges between X' and Y' are merged into a single edge
+regardless of whether it was a call or a jump, as both are equall expensive from
+native to guest. Note: tail calls are disabled.
+
+Now that we work with an acyclic graph with a single entrance, we need to solve the
+following problem:
+- Let I denote the size of the interpreter stack.
+- Let S denote the amount of bytes native -> guest transition requires.
+
+We must color nodes in two colors: black (denoting guest code) and red (denoting
+native code). Initially, all nodes are black.
+
+If a red node has an edge into a black node, that edge gains weight of S. Initially,
+all edges have weight of 0.
+
+We must find such a coloring that:
+- On any path from the root, the weight of edges is at most I.
+- The total size of red colored nodes is at most T.
+- The total number of cycles executed by red nodes is as big as possible.

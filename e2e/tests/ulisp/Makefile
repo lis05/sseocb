@@ -1,8 +1,9 @@
 COMMON_DIR := ../../common
 COMMON_MODE ?= guest
 CC := ../../../scripts/clang-sseocb
+CFLAGS := -DHEAP_SIZE=64
 
-GUEST_SOURCES := guest.c
+GUEST_SOURCES := guest.c ulisp.c
 NATIVE_SOURCES := $(wildcard native.c)
 COMMON_SOURCES := $(wildcard $(COMMON_DIR)/*.c)
 
@@ -31,27 +32,27 @@ common: artifacts/common.o
 
 artifacts/common/%.o: $(COMMON_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(COMMON_MODE) -I$(COMMON_DIR) -I. -c $< -o $@
+	$(CC) $(COMMON_MODE) $(CFLAGS) -I$(COMMON_DIR) -I. -c $< -o $@
 
 artifacts/common.o: $(COMMON_OBJS)
 	@mkdir -p artifacts
-	$(CC) $(COMMON_MODE)-merge $^ -o $@
+	$(CC) $(COMMON_MODE)-merge $(CFLAGS) $^ -o $@
 
 artifacts/%.guest.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) guest -I$(COMMON_DIR) -I. -c $< -o $@
+	$(CC) guest $(CFLAGS) -I$(COMMON_DIR) -I. -c $< -o $@
 
 artifacts/%.native.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) native -I$(COMMON_DIR) -I. -c $< -o $@
+	$(CC) native $(CFLAGS) -I$(COMMON_DIR) -I. -c $< -o $@
 
 artifacts/guest.o: $(GUEST_MERGE_INPUTS)
 	@mkdir -p artifacts
-	$(CC) guest-merge $(GUEST_MERGE_INPUTS) -o $@
+	$(CC) guest-merge $(CFLAGS) $(GUEST_MERGE_INPUTS) -o $@
 
 artifacts/guest-native.o: $(NATIVE_MERGE_INPUTS)
 	@mkdir -p artifacts
-	$(CC) native-merge $(NATIVE_MERGE_INPUTS) -o $@
+	$(CC) native-merge $(CFLAGS) $(NATIVE_MERGE_INPUTS) -o $@
 
 clean:
 	rm -rf artifacts
